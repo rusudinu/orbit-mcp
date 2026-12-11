@@ -7,10 +7,10 @@ import SwiftUI
 
 struct MenuBarView: View {
     @EnvironmentObject private var state: AppState
-    @State private var copyFeedback: CopyFeedback?
+    @OrbitState private var copyFeedback: CopyFeedback?
     /// When set, the popover shows an explanation of what we access and why,
     /// and asks the user to continue before macOS shows its own prompt.
-    @State private var permissionPrime: PermissionPrime?
+    @OrbitState private var permissionPrime: PermissionPrime?
 
     enum CopyFeedback: Equatable {
         case url
@@ -83,6 +83,7 @@ struct MenuBarView: View {
                     case .calendar: Task { await state.requestCalendarAccess() }
                     }
                 }
+                .disabled(state.serverStatus == .starting)
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
             }
@@ -159,6 +160,15 @@ struct MenuBarView: View {
                 grant: nil
             )
             mailSendRow
+            HStack(spacing: 5) {
+                Text("Local Inbox Index").font(.caption)
+                HintButton(text: "Optional local cache for inbox search. Stores sender, subject, dates, status, attachment names and types. No message bodies. Switching off pauses updates and keeps the cache.")
+                Spacer()
+                Text(state.indexNote).font(.caption2).foregroundStyle(.secondary)
+                Toggle("",isOn:$state.indexEnabled)
+                    .toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                    .disabled(!state.mailEnabled)
+            }.padding(.leading,16)
             toolGroupRow(
                 label: "Date & Time",
                 enabled: $state.timeEnabled,
@@ -490,6 +500,7 @@ struct MenuBarView: View {
                 Button("Start server") {
                     Task { await state.startServer() }
                 }
+                .disabled(state.serverStatus == .starting)
                 .keyboardShortcut(.defaultAction)
             }
             Spacer()
@@ -535,16 +546,13 @@ struct MenuBarView: View {
     }
 }
 
-#Preview {
-    MenuBarView().environmentObject(AppState())
-}
 
 /// Small info-icon button that opens a popover with explanatory text on click.
 /// Tooltips alone (`.help`) aren't accessible from a click, so we expose the
 /// same hint via a popover for users who tap rather than hover.
 private struct HintButton: View {
     let text: String
-    @State private var isPresented = false
+    @OrbitState private var isPresented = false
 
     var body: some View {
         Button {
@@ -566,3 +574,5 @@ private struct HintButton: View {
         }
     }
 }
+
+private typealias OrbitState<T> = SwiftUI.State<T>

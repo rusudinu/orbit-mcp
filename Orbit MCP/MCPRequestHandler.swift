@@ -590,7 +590,17 @@ actor MCPRequestHandler {
                 mailbox: arguments["mailbox"] as? String,
                 query: arguments["query"] as? String,
                 unreadOnly: arguments["unreadOnly"] as? Bool ?? false,
-                limit: arguments["limit"] as? Int ?? 25
+                limit: arguments["limit"] as? Int ?? 25,
+                start: arguments["start"] as? String,
+                end: arguments["end"] as? String,
+                replied: arguments["replied"] as? Bool,
+                searchBody: arguments["searchBody"] as? Bool ?? false,
+                offset: arguments["offset"] as? Int ?? 0,
+                scanLimit: arguments["scanLimit"] as? Int,
+                dateField: arguments["dateField"] as? String ?? "received",
+                useIndex: arguments["useIndex"] as? Bool ?? false,
+                mimeType: arguments["mimeType"] as? String,
+                minBytes: arguments["minBytes"] as? Int
             )
             let results = try await mail.search(q)
             return Self.toolResult(json: results)

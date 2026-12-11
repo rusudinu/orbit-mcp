@@ -17,239 +17,426 @@ import AppKit
 
 actor MailService {
 
-    // MARK: Public API
+    private var index:MailIndex?
+    private var accounts:[(String,String)] = []
+    private var nextBox=0
+    private var listUpdated=Date.distantPast
+    private var backoff=[String:Date]()
 
-    /// List every mail account and the names of its mailboxes.
+    func closeIndex() {
+        index=nil
+        accounts=[]
+        backoff=[:]
+        listUpdated = .distantPast
+    }
+
+    func syncStep() async throws -> String {
+        try Task.checkCancellation()
+        if index==nil { index=try MailIndex() }
+        guard let index else {return "Off"}
+        if accounts.isEmpty || Date().timeIntervalSince(listUpdated)>900 {
+            let folders=try await listMailboxes()
+            try Task.checkCancellation()
+            accounts=folders.accounts.compactMap { a in
+                guard let inbox=a.mailboxes.first(where:{["inbox","входящие"].contains($0.lowercased())}) else {return nil}
+                return (a.name,inbox)
+            }
+            try index.retainAccounts(accounts)
+            listUpdated=Date()
+        }
+        guard !accounts.isEmpty else {return "No inboxes"}
+        let now=Date().timeIntervalSince1970
+        for _ in accounts.indices {
+            let (a,b)=accounts[nextBox % accounts.count]
+            nextBox=(nextBox+1)%accounts.count
+            let k=a+"\n"+b
+            if (backoff[k] ?? .distantPast)>Date() {continue}
+            let progress=try index.progress(a,b)
+            let refresh=progress.cursor>0 && now-progress.head>300
+            if progress.cursor==0 && now-progress.head<300 {continue}
+            let offset=refresh ? 0 : progress.cursor
+            do {
+                var query=SearchQuery(account:a,mailbox:b,limit:5,offset:offset,scanLimit:5)
+                query.indexStep=true
+                let page=try await search(query)
+                try Task.checkCancellation()
+                let ids=try page.items.map{try decodeRef($0.id).id}
+                let headOnly=refresh && page.nextOffset != nil && abs(page.totalInMailbox-progress.total)<5
+                try index.store(page,a,b,offset,headOnly,ids)
+                let older=page.items.last?.dateReceived.map{now-$0.timeIntervalSince1970>30*86400} ?? false
+                if older && !refresh {backoff[k]=Date().addingTimeInterval(45)}
+                return "\(nextBox == 0 ? accounts.count : nextBox)/\(accounts.count) · \(offset+ids.count)/\(page.totalInMailbox)"
+            } catch {
+                backoff[k]=Date().addingTimeInterval(90)
+                throw error
+            }
+        }
+        return "Waiting"
+    }
+
+
+    // Apple events carry dates, booleans and text without manually constructing JSON.
+    private func readEvent(_ source: String) async throws -> MailValue {
+        try await MainActor.run {
+            guard let script = NSAppleScript(source: source) else { throw MailError.scriptError("Cannot load Mail script") }
+            var error: NSDictionary?
+            let result = script.executeAndReturnError(&error)
+            if let error {
+                let code = error["NSAppleScriptErrorNumber"] as? Int ?? -1
+                if code == -1743 || code == -1744 { throw MailError.accessDenied("Allow Orbit to control Mail in Automation.") }
+                throw MailError.scriptError("Mail read failed (\(code)): \(error["NSAppleScriptErrorMessage"] as? String ?? "Apple event failed")")
+            }
+            return MailValue(result)
+        }
+    }
+
     func listMailboxes() async throws -> MailStructure {
-        let script = """
-        \(Self.jsonHelpers)
+        let result = try await readEvent("""
         tell application "Mail"
-            set out to "["
-            set firstAcc to true
+            set rowsOut to {}
             repeat with a in accounts
-                set accName to my safeText(name of a)
-                set boxes to "["
-                set firstBox to true
-                repeat with m in mailboxes of a
-                    set bName to my safeText(name of m)
-                    if firstBox then
-                        set firstBox to false
-                    else
-                        set boxes to boxes & ","
-                    end if
-                    set boxes to boxes & "\\"" & my jsonEscape(bName) & "\\""
+                set boxesOut to {}
+                repeat with bx in mailboxes of a
+                    set n to missing value
+                    try
+                        set n to unread count of bx
+                    end try
+                    set end of boxesOut to {name of bx, n}
                 end repeat
-                set boxes to boxes & "]"
-                if firstAcc then
-                    set firstAcc to false
-                else
-                    set out to out & ","
-                end if
-                set out to out & "{\\"name\\":\\"" & my jsonEscape(accName) & "\\",\\"mailboxes\\":" & boxes & "}"
+                set end of rowsOut to {name of a, boxesOut}
             end repeat
-            set out to out & "]"
-            return out
+            return rowsOut
         end tell
-        """
-        let output = try await runScript(script)
-        guard let data = output.data(using: .utf8),
-              let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            throw MailError.scriptError("Could not parse Mail account list response.")
-        }
-        let accounts: [MailAccount] = raw.map { entry in
-            MailAccount(
-                name: entry["name"] as? String ?? "",
-                mailboxes: (entry["mailboxes"] as? [String]) ?? []
-            )
-        }
-        return MailStructure(accounts: accounts.sorted { $0.name < $1.name })
+        """)
+        guard result.isList else { throw MailError.scriptError("Invalid account list") }
+        return MailStructure(accounts: result.list.map { a in
+            let counts = a[1].list.map { MailCount(mailbox: $0[0].text, unread: $0[1].number.flatMap { $0 >= 0 ? $0 : nil }) }
+            return MailAccount(name: a[0].text, mailboxes: counts.map(\.mailbox), unreadCounts: counts)
+        }.sorted { $0.name < $1.name })
     }
 
     struct SearchQuery {
         var account: String? = nil
         var mailbox: String? = nil
         var query: String? = nil
-        var unreadOnly: Bool = false
-        var limit: Int = 25
+        var unreadOnly = false
+        var limit = 25
+        var start: String? = nil
+        var end: String? = nil
+        var replied: Bool? = nil
+        var searchBody = false
+        var offset = 0
+        var scanLimit: Int? = nil
+        var dateField = "received"
+        var useIndex = false
+        var mimeType:String? = nil
+        var minBytes:Int? = nil
+        var indexStep = false
     }
 
-    /// Search recent messages in a mailbox. Defaults to the unified inbox.
-    /// The free-text query matches subject and sender (case-insensitive).
-    func search(_ q: SearchQuery) async throws -> [MessageSummary] {
-        let limit = max(1, min(q.limit, 100))
-        let queryEsc = q.query.flatMap { $0.isEmpty ? nil : escapeForAS($0) }
-        // With a query we scan deeper since matches may be older; without one we
-        // only need the newest `limit` messages.
-        let scanCap = queryEsc == nil ? limit : 300
-        let mailboxExpr = mailboxExpr(account: q.account, mailbox: q.mailbox)
-        // When we fall back to the unified inbox but an account was named, filter
-        // by account inside the loop.
-        let accountFilter: String
-        if let acc = q.account, !acc.isEmpty, isUnifiedScope(account: q.account, mailbox: q.mailbox) {
-            accountFilter = """
-            if accName is not "\(escapeForAS(acc))" then set skipMsg to true
-            """
-        } else {
-            accountFilter = ""
+    func search(_ q: SearchQuery) async throws -> MailPage {
+        func parse(_ s: String?) throws -> Date? {
+            guard let s else { return nil }
+            guard let d = parseISODate(s) else { throw MailError.invalidInput("Expected ISO 8601 date with timezone") }
+            return d
         }
-        let queryClause: String
-        if let queryEsc {
-            queryClause = """
-            if (subj does not contain "\(queryEsc)") and (sndr does not contain "\(queryEsc)") then
-                set skipMsg to true
-            end if
-            """
-        } else {
-            queryClause = ""
+        let start = try parse(q.start), end = try parse(q.end)
+        if let start, let end, start >= end { throw MailError.invalidInput("start must precede end") }
+        guard (0...10000000).contains(q.offset), ["received","sent"].contains(q.dateField) else { throw MailError.invalidInput("Invalid offset or dateField") }
+        if q.useIndex || q.mimeType != nil || q.minBytes != nil {
+            guard !q.searchBody else { throw MailError.invalidInput("Body searches require live Mail.") }
+            guard let index,!accounts.isEmpty else {throw MailError.invalidInput("Enable Local Inbox Index in Orbit and wait for sync.") }
+            return try index.search(q,start,end)
         }
-        let unreadClause = q.unreadOnly ? "if rstat then set skipMsg to true" : ""
+        let unified = isUnifiedScope(account: q.account, mailbox: q.mailbox)
+        if unified, let box = q.mailbox, !box.isEmpty, Self.unifiedMailboxes[box.lowercased()] == nil { throw MailError.invalidInput("A custom mailbox requires an account") }
+        let box = mailboxExpr(account: q.account, mailbox: q.mailbox)
+        let limit = min(100,max(1,q.limit))
+        let needle = q.query ?? ""
+        let body = q.searchBody && !needle.isEmpty
+        let span = min(body ? 25 : 300,max(1,q.scanLimit ?? (body ? 10 : max(50,limit))))
+        var out = MailPage(items: [], scanned: 0, totalInMailbox: 0, nextOffset: nil)
+        let clock = ContinuousClock()
+        let began = clock.now
+        var preferRows = body || q.indexStep
+        while out.scanned < span && out.items.count < limit {
+            try Task.checkCancellation()
+            let lo = q.offset + out.scanned + 1
+            let plain = needle.isEmpty && !q.unreadOnly && q.replied == nil && start == nil && end == nil && (!unified || q.account == nil)
+            if out.scanned > 0 && began.duration(to:clock.now) > .seconds(12) { break }
+            let size = body ? 3 : (preferRows ? 6 : 25)
+            var hi = lo + min(size,span-out.scanned,plain ? limit-out.items.count : size) - 1
+            var data: MailValue
+            do {
+                data = try await readEvent(preferRows || lo == hi ? rowScript(box,lo,hi,body,q.indexStep) : batchScript(box,lo,hi))
+                if data[2].text == "changed" && out.scanned > 0 { out.mailboxChanged = true; break }
+                if !preferRows && (data[2].available || data[1].list.contains(where: {
+                    $0[0].number == nil || $0[3].flag == nil || $0[8].text.isEmpty || $0[9].text.isEmpty
+                })) {
+                    preferRows = true
+                    hi = min(hi, lo + 5)
+                    data = try await readEvent(rowScript(box,lo,hi,body,q.indexStep))
+                }
+            } catch MailError.scriptError(let detail) where detail.contains("Mailbox changed") {
+                if out.scanned > 0 { out.mailboxChanged = true; break }
+                preferRows = true
+                hi = min(hi, lo + 5)
+                data = try await readEvent(rowScript(box,lo,hi,body,q.indexStep))
+            }
+            if out.scanned > 0 && data[0].number != out.totalInMailbox { out.mailboxChanged = true; break }
+            guard let total = data[0].number, data[1].isList else { throw MailError.scriptError("Invalid Mail page") }
+            out.totalInMailbox = total
+            if lo > total { break }
+            let rows = data[1].list
+            guard rows.count == min(hi,total)-lo+1 else { throw MailError.scriptError("Mailbox changed. Retry this page.") }
+            for row in rows {
+                let pos = q.offset + out.scanned + 1
+                out.scanned += 1
+                guard let mid = row[0].number, mid > 0, let read = row[3].flag, !row[8].text.isEmpty, !row[9].text.isEmpty else { throw MailError.scriptError("Mail returned incomplete message metadata at \(pos)") }
+                if let account = q.account, !account.isEmpty, account != row[8].text { continue }
+                if q.unreadOnly && read { continue }
+                if let replied = q.replied {
+                    guard let flag = row[7].flag else { out.unknownReplyStatus += 1; continue }
+                    if replied != flag { continue }
+                }
+                if start != nil || end != nil {
+                    guard let d = row[q.dateField == "sent" ? 5 : 6].date else { out.unknownDates += 1; continue }
+                    if let start, d < start { continue }
+                    if let end, d >= end { continue }
+                }
+                if !needle.isEmpty && ![row[1].text,row[2].text].contains(where: { $0.localizedCaseInsensitiveContains(needle) }) {
+                    if !body { continue }
+                    guard row[10].available else { out.unavailableBodies += 1; continue }
+                    if !row[10].text.localizedCaseInsensitiveContains(needle) { continue }
+                }
+                let ref = MailMessageRef(account: row[8].text,mailbox: row[9].text,id: mid,source:q.mailbox,unified:unified,position:pos)
+                out.items.append(MessageSummary(id:encodeRef(ref),account:ref.account,mailbox:ref.mailbox,subject:row[1].text,sender:row[2].text,dateSent:row[5].date,dateReceived:row[6].date,isRead:read,isFlagged:row[4].flag ?? false,wasRepliedTo:row[7].flag,attachments:q.indexStep ? Self.decodeFiles(row[11]) : nil))
+                if out.items.count == limit { break }
+            }
+            if q.offset + out.scanned >= total { break }
+        }
+        if q.offset + out.scanned < out.totalInMailbox { out.nextOffset = q.offset + out.scanned }
+        return out
+    }
 
-        let script = """
-        \(Self.jsonHelpers)
+    // Keep an individual message together when range queries would repeatedly
+    // traverse a large IMAP mailbox or when requesting rich text.
+    private func rowScript(_ box:String,_ lo:Int,_ hi:Int,_ body:Bool,_ indexStep:Bool) -> String {
+        """
         tell application "Mail"
-            set mbx to \(mailboxExpr)
-            set total to (count of messages of mbx)
-            set scanMax to \(scanCap)
-            if total < scanMax then set scanMax to total
-            set out to "["
-            set firstM to true
-            set collected to 0
-            repeat with i from 1 to scanMax
-                if collected ≥ \(limit) then exit repeat
-                set m to message i of mbx
-                set subj to my safeText(subject of m)
-                set sndr to my safeText(sender of m)
-                set rstat to (read status of m)
-                set fstat to (flagged status of m)
-                set accName to ""
-                try
-                    set accName to my safeText(name of (account of (mailbox of m)))
-                end try
-                set skipMsg to false
-                \(unreadClause)
-                \(queryClause)
-                \(accountFilter)
-                if not skipMsg then
-                    set mid to (id of m)
-                    set mbName to ""
-                    try
-                        set mbName to my safeText(name of (mailbox of m))
-                    end try
-                    set dsent to ""
-                    try
-                        set dsent to ((date sent of m) as «class isot» as string)
-                    end try
-                    set drecv to ""
-                    try
-                        set drecv to ((date received of m) as «class isot» as string)
-                    end try
-                    if rstat then
-                        set rOut to "true"
-                    else
-                        set rOut to "false"
-                    end if
-                    if fstat then
-                        set fOut to "true"
-                    else
-                        set fOut to "false"
-                    end if
-                    if firstM then
-                        set firstM to false
-                    else
-                        set out to out & ","
-                    end if
-                    set out to out & "{\\"account\\":\\"" & my jsonEscape(accName) & "\\",\\"mailbox\\":\\"" & my jsonEscape(mbName) & "\\",\\"messageId\\":" & mid & ",\\"subject\\":\\"" & my jsonEscape(subj) & "\\",\\"sender\\":\\"" & my jsonEscape(sndr) & "\\",\\"dateSent\\":\\"" & my jsonEscape(dsent) & "\\",\\"dateReceived\\":\\"" & my jsonEscape(drecv) & "\\",\\"read\\":" & rOut & ",\\"flagged\\":" & fOut & "}"
-                    set collected to collected + 1
+            set bx to \(box)
+            set numMsgs to count of messages of bx
+            set loIx to \(lo)
+            set hiIx to \(hi)
+            if hiIx > numMsgs then set hiIx to numMsgs
+            if loIx > hiIx then return {numMsgs, {}}
+            set orbitResolved to {}
+            try
+                set orbitResolved to get messages loIx thru hiIx of bx
+                if (count of orbitResolved) is not (hiIx - loIx + 1) then set orbitResolved to {}
+                if (count of orbitResolved) > 0 then
+                    if (id of item 1 of orbitResolved) is not (id of message loIx of bx) then set orbitResolved to {}
                 end if
+            on error
+                set orbitResolved to {}
+            end try
+            set rowsOut to {}
+            repeat with orbitIx from loIx to hiIx
+                if (count of orbitResolved) > 0 then
+                    set orbitMsg to item (orbitIx - loIx + 1) of orbitResolved
+                else
+                    set orbitMsg to get message orbitIx of bx
+                end if
+                set orbitID to id of orbitMsg
+                set orbitBox to mailbox of orbitMsg
+                set orbitAcc to name of (account of orbitBox)
+                set orbitName to name of orbitBox
+                set orbitSent to missing value
+                set orbitGot to missing value
+                set orbitReply to missing value
+                set orbitText to missing value
+                try
+                    set orbitSent to date sent of orbitMsg
+                end try
+                try
+                    set orbitGot to date received of orbitMsg
+                end try
+                try
+                    set orbitReply to was replied to of orbitMsg
+                end try
+                \(body ? "try\nset orbitText to (content of orbitMsg) as text\nend try" : "")
+                set orbitMetadata to missing value
+                \(indexStep ? Self.attachmentScript("orbitMsg") : "")
+                \(indexStep ? "set orbitMetadata to orbitReadFilesout" : "")
+                set orbitRow to {orbitID, subject of orbitMsg, sender of orbitMsg, read status of orbitMsg, flagged status of orbitMsg, orbitSent, orbitGot, orbitReply, orbitAcc, orbitName, orbitText, orbitMetadata}
+                if (id of orbitMsg) is not orbitID then error "Mailbox changed during lookup"
+                set end of rowsOut to orbitRow
             end repeat
-            set out to out & "]"
-            return out
+            if (id of message loIx of bx) is not (item 1 of item 1 of rowsOut) then error "Mailbox changed during lookup"
+            return {numMsgs, rowsOut}
         end tell
         """
-        let output = try await runScript(script)
-        guard let data = output.data(using: .utf8),
-              let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            throw MailError.scriptError("Could not parse Mail search response.")
-        }
-        return raw.map { entry in summary(from: entry) }
+    }
+
+    // Apple Mail may resolve each indexed request by walking an entire IMAP
+    // folder. Read bounded columns and reject mixed pages after a resync.
+    private func batchScript(_ box:String,_ lo:Int,_ hi:Int) -> String {
+        let fields = ["id","subject","sender","read status","flagged status","date sent","date received","was replied to","name of account of mailbox","name of mailbox"]
+        let columns = fields.enumerated().map { j,prop in
+            """
+            set col\(j) to get \(prop) of messages loIx thru hiIx of bx
+            if class of col\(j) is not list then error "Not a list"
+            if (count of col\(j)) is not (hiIx - loIx + 1) then error "Wrong column size"
+            """
+        }.joined(separator:"\n")
+        let values = fields.indices.map { "(item j of col\($0))" }.joined(separator:", ")
+        return """
+        tell application "Mail"
+            set bx to \(box)
+            set numMsgs to count of messages of bx
+            set loIx to \(lo)
+            set hiIx to \(hi)
+            if hiIx > numMsgs then set hiIx to numMsgs
+            if loIx > hiIx then return {numMsgs, {}}
+            try
+                \(columns)
+                set orbitCheckIDs to get id of messages loIx thru hiIx of bx
+                if orbitCheckIDs is not equal to col0 then return {numMsgs, {}, "changed"}
+                if (get id of message loIx of bx) is not (item 1 of col0) then error "Range order mismatch"
+                set rowsOut to {}
+                repeat with j from 1 to (hiIx - loIx + 1)
+                    set end of rowsOut to {\(values)}
+                end repeat
+                return {numMsgs, rowsOut}
+            on error errText number errCode
+                if errCode is -1743 or errCode is -1744 or errCode is -1712 then error errText number errCode
+                return {numMsgs, {}, "fallback"}
+            end try
+        end tell
+        """
+    }
+    private static func attachmentScript(_ variable:String) -> String {
+        """
+            set orbitNeedsHeader to false
+            set orbitReadFilesout to missing value
+            set orbitFileCount to missing value
+            try
+                set orbitFileCount to count of mail attachments of \(variable)
+            end try
+            set orbitNames to {}
+            if orbitFileCount is missing value or orbitFileCount is 0 then
+                try
+                    set orbitNames to get name of every mail attachment of \(variable)
+                    if class of orbitNames is list then set orbitFileCount to count of orbitNames
+                end try
+            end if
+            if orbitFileCount is not missing value then
+                set orbitReadFilesout to {}
+                repeat with orbitFileIndex from 1 to orbitFileCount
+                    set orbitFilename to missing value
+                    set orbitMime to missing value
+                    set orbitSize to missing value
+                    set orbitLocal to missing value
+                    try
+                        set orbitFilename to name of mail attachment orbitFileIndex of \(variable)
+                    end try
+                    if orbitFilename is missing value then
+                        try
+                            set orbitFilename to item orbitFileIndex of orbitNames
+                        end try
+                    end if
+                    try
+                        set orbitMime to MIME type of mail attachment orbitFileIndex of \(variable)
+                    end try
+                    try
+                        set orbitSize to file size of mail attachment orbitFileIndex of \(variable)
+                    end try
+                    try
+                        set orbitLocal to downloaded of mail attachment orbitFileIndex of \(variable)
+                    end try
+                    if orbitMime is missing value or orbitMime is "" or orbitMime is "application/octet-stream" then set orbitNeedsHeader to true
+                    set end of orbitReadFilesout to {orbitFilename, orbitMime, orbitSize, orbitLocal}
+                end repeat
+            end if
+        """
     }
 
     func getMessage(id: String) async throws -> Message {
         let ref = try decodeRef(id)
-        let locate = locateBlock(ref)
-        let script = """
-        \(Self.jsonHelpers)
-        on jsonArray(lst)
-            set s to "["
-            set f to true
-            repeat with x in lst
-                if f then
-                    set f to false
-                else
-                    set s to s & ","
-                end if
-                set s to s & "\\"" & my jsonEscape(x as text) & "\\""
-            end repeat
-            return s & "]"
-        end jsonArray
+        let r = try await readEvent("""
         tell application "Mail"
-            \(locate)
-            set subj to my safeText(subject of m)
-            set sndr to my safeText(sender of m)
-            set rstat to (read status of m)
-            set fstat to (flagged status of m)
-            set toAddrs to {}
+            \(readLocation(ref))
+            set orbitReadTos to {}
+            set orbitReadCopies to {}
+            set orbitReadSentat to missing value
+            set orbitReadGotat to missing value
+            set orbitReadRepliedflag to missing value
+            set orbitReadHdr to missing value
+            set orbitReadNetid to missing value
+            set orbitReadFilesout to missing value
             try
-                set toAddrs to address of every to recipient of m
+                set orbitReadTos to address of every to recipient of m
             end try
-            set ccAddrs to {}
             try
-                set ccAddrs to address of every cc recipient of m
+                set orbitReadCopies to address of every cc recipient of m
             end try
-            set bodyText to my safeText(content of m)
-            set dsent to ""
             try
-                set dsent to ((date sent of m) as «class isot» as string)
+                set orbitReadSentat to date sent of m
             end try
-            set drecv to ""
             try
-                set drecv to ((date received of m) as «class isot» as string)
+                set orbitReadGotat to date received of m
             end try
-            if rstat then
-                set rOut to "true"
-            else
-                set rOut to "false"
+            try
+                set orbitReadRepliedflag to was replied to of m
+            end try
+            try
+                set orbitReadNetid to message id of m
+            end try
+            try
+                set orbitReadHdr to all headers of m
+            end try
+            set orbitReadBodytext to content of m as text
+            \(Self.attachmentScript("m"))
+            set orbitRaw to ""
+            if orbitNeedsHeader then
+                try
+                    if (message size of m) ≤ 2097152 then set orbitRaw to source of m as text
+                end try
             end if
-            if fstat then
-                set fOut to "true"
-            else
-                set fOut to "false"
-            end if
-            return "{\\"subject\\":\\"" & my jsonEscape(subj) & "\\",\\"sender\\":\\"" & my jsonEscape(sndr) & "\\",\\"to\\":" & my jsonArray(toAddrs) & ",\\"cc\\":" & my jsonArray(ccAddrs) & ",\\"dateSent\\":\\"" & my jsonEscape(dsent) & "\\",\\"dateReceived\\":\\"" & my jsonEscape(drecv) & "\\",\\"read\\":" & rOut & ",\\"flagged\\":" & fOut & ",\\"content\\":\\"" & my jsonEscape(bodyText) & "\\"}"
+            set orbitReadResultrow to {subject of m, sender of m, orbitReadTos, orbitReadCopies, orbitReadSentat, orbitReadGotat, read status of m, flagged status of m, orbitReadBodytext, orbitReadRepliedflag, orbitReadNetid, orbitReadHdr, orbitReadFilesout, orbitRaw}
+            if (id of m) is not \(ref.id) then return "__NOT_FOUND__"
+            return orbitReadResultrow
         end tell
-        """
-        let output = try await runScript(script)
-        if output.trimmingCharacters(in: .whitespacesAndNewlines) == "__NOT_FOUND__" {
-            throw MailError.notFound("No message for identifier '\(id)'.")
+        """)
+        if r.text == "__NOT_FOUND__" { throw MailError.notFound("Message moved or no longer available. Search again.") }
+        guard r.list.count >= 13, let read = r[6].flag, r[8].available else { throw MailError.scriptError("Incomplete Mail response") }
+        let links = Self.links(r[11].text)
+        let files = Self.decodeFiles(r[12],headers:MailMIME.parts(r[13].text))
+        let net = r[10].text.trimmingCharacters(in:CharacterSet(charactersIn:"<> \r\n\t"))
+        return Message(id:id,account:ref.account,mailbox:ref.mailbox,subject:r[0].text,sender:r[1].text,to:r[2].list.map(\.text),cc:r[3].list.map(\.text),dateSent:r[4].date,dateReceived:r[5].date,isRead:read,isFlagged:r[7].flag ?? false,content:r[8].text,wasRepliedTo:r[9].flag,messageID:net.isEmpty ? nil : net,inReplyTo:links["in-reply-to"]?.last,references:links["references"] ?? [],attachments:files,attachmentCount:files?.count,attachmentStatus:MailFile.status(files))
+    }
+
+    static func decodeFiles(_ raw:MailValue,headers:[String:Set<String>]=[:]) -> [MailFile]? {
+        guard raw.isList else { return nil }
+        return raw.list.map { item in
+            MailMIME.resolve(MailFile(name:item[0].text, mimeType:item[1].text, sizeBytes:item[2].number.flatMap { $0 >= 0 ? $0 : nil }, downloaded:item[3].flag),headers)
         }
-        guard let data = output.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw MailError.scriptError("Could not parse Mail message response.")
+    }
+
+    static func links(_ raw:String) -> [String:[String]] {
+        let unfolded = raw.replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n").replacingOccurrences(of:"\n[ \t]+",with:" ",options:.regularExpression)
+        var out = [String:[String]]()
+        for line in unfolded.components(separatedBy:"\n") {
+            if line.isEmpty { break }
+            let parts = line.split(separator:":",maxSplits:1)
+            guard parts.count==2 else { continue }
+            let key = parts[0].lowercased()
+            guard key=="in-reply-to" || key=="references" else { continue }
+            for token in parts[1].split(separator:"<").dropFirst() {
+                if let end = token.firstIndex(of:">") { out[key,default:[]].append(String(token[..<end])) }
+            }
         }
-        return Message(
-            id: id,
-            account: ref.account,
-            mailbox: ref.mailbox,
-            subject: dict["subject"] as? String ?? "",
-            sender: dict["sender"] as? String ?? "",
-            to: dict["to"] as? [String] ?? [],
-            cc: dict["cc"] as? [String] ?? [],
-            dateSent: parseISODate(dict["dateSent"] as? String ?? ""),
-            dateReceived: parseISODate(dict["dateReceived"] as? String ?? ""),
-            isRead: dict["read"] as? Bool ?? false,
-            isFlagged: dict["flagged"] as? Bool ?? false,
-            content: dict["content"] as? String ?? ""
-        )
+        return out
     }
 
     struct SendInput {
@@ -337,7 +524,7 @@ actor MailService {
             dateSent: message.dateSent,
             dateReceived: message.dateReceived,
             isRead: message.isRead,
-            isFlagged: message.isFlagged
+            isFlagged: message.isFlagged, wasRepliedTo: message.wasRepliedTo
         )
     }
 
@@ -387,35 +574,6 @@ actor MailService {
 
     // MARK: Helpers
 
-    /// Shared AppleScript handlers for JSON-escaping arbitrary text.
-    private static let jsonHelpers = """
-    on safeText(x)
-        try
-            return x as text
-        on error
-            return ""
-        end try
-    end safeText
-    on jsonEscape(s)
-        set txt to s as text
-        set txt to my replaceText(txt, "\\\\", "\\\\\\\\")
-        set txt to my replaceText(txt, "\\"", "\\\\\\"")
-        set txt to my replaceText(txt, tab, "\\\\t")
-        set txt to my replaceText(txt, return & linefeed, "\\\\n")
-        set txt to my replaceText(txt, linefeed, "\\\\n")
-        set txt to my replaceText(txt, return, "\\\\n")
-        return txt
-    end jsonEscape
-    on replaceText(theText, oldText, newText)
-        set AppleScript's text item delimiters to oldText
-        set parts to text items of theText
-        set AppleScript's text item delimiters to newText
-        set theText to parts as text
-        set AppleScript's text item delimiters to ""
-        return theText
-    end replaceText
-    """
-
     private static let unifiedMailboxes: [String: String] = [
         "inbox": "inbox",
         "sent": "sent mailbox",
@@ -436,7 +594,7 @@ actor MailService {
     /// AppleScript expression resolving to the mailbox to scan.
     private func mailboxExpr(account: String?, mailbox: String?) -> String {
         if let acc = account, !acc.isEmpty, let mb = mailbox, !mb.isEmpty {
-            return "mailbox \"\(escapeForAS(mb))\" of (first account whose name is \"\(escapeForAS(acc))\")"
+            return "(first mailbox of (first account whose name is \"\(escapeForAS(acc))\") whose name is \"\(escapeForAS(mb))\")"
         }
         if let mb = mailbox, let unified = Self.unifiedMailboxes[mb.lowercased()] {
             return unified
@@ -447,6 +605,57 @@ actor MailService {
 
     /// AppleScript that binds `m` to the referenced message or returns
     /// "__NOT_FOUND__" from the enclosing handler.
+    private func readLocation(_ ref: MailMessageRef) -> String {
+        let start = max(1,ref.position ?? 1)
+        let scope = mailboxExpr(account: ref.unified != false ? nil : ref.account, mailbox: ref.source)
+        return """
+        set foundItem to false
+        try
+            set targetBox to \(scope)
+            try
+                set m to get «class mssg» id \(ref.id) of targetBox
+                if (id of m) is \(ref.id) then
+                    set actualBox to mailbox of m
+                    if (name of actualBox as text) is "\(escapeForAS(ref.mailbox))" and (name of (account of actualBox) as text) is "\(escapeForAS(ref.account))" then set foundItem to true
+                end if
+            end try
+            if not foundItem then
+                set maxIndex to count of messages of targetBox
+                set lowBound to (\(start) - 25)
+                if lowBound < 1 then set lowBound to 1
+                if maxIndex > lowBound + 299 then set maxIndex to lowBound + 299
+                repeat with k from (lowBound - 1) to maxIndex
+                    set idx to k as integer
+                    if idx is (lowBound - 1) then
+                        set idx to \(start)
+                    else if idx is \(start) then
+                        set idx to 0
+                    end if
+                    if idx > 0 and idx ≤ maxIndex then
+                        try
+                            set m to get message idx of targetBox
+                            if (id of m) is \(ref.id) then
+                                set actualBox to mailbox of m
+                                if (name of actualBox as text) is "\(escapeForAS(ref.mailbox))" and (name of (account of actualBox) as text) is "\(escapeForAS(ref.account))" then
+                                    set foundItem to true
+                                    exit repeat
+                                end if
+                            end if
+                        on error errText number errCode
+                            if errCode is not -1728 then error errText number errCode
+                        end try
+                    end if
+                end repeat
+            end if
+        on error errText number errCode
+            if errCode is not -1728 then error errText number errCode
+        end try
+        if not foundItem then
+            \(locateBlock(ref))
+        end if
+        """
+    }
+
     private func locateBlock(_ ref: MailMessageRef) -> String {
         return """
         try
@@ -457,24 +666,6 @@ actor MailService {
             return "__NOT_FOUND__"
         end try
         """
-    }
-
-    private func summary(from entry: [String: Any]) -> MessageSummary {
-        let account = entry["account"] as? String ?? ""
-        let mailbox = entry["mailbox"] as? String ?? ""
-        let messageId = (entry["messageId"] as? NSNumber)?.intValue ?? (entry["messageId"] as? Int) ?? 0
-        let id = encodeRef(MailMessageRef(account: account, mailbox: mailbox, id: messageId))
-        return MessageSummary(
-            id: id,
-            account: account,
-            mailbox: mailbox,
-            subject: entry["subject"] as? String ?? "",
-            sender: entry["sender"] as? String ?? "",
-            dateSent: parseISODate(entry["dateSent"] as? String ?? ""),
-            dateReceived: parseISODate(entry["dateReceived"] as? String ?? ""),
-            isRead: entry["read"] as? Bool ?? false,
-            isFlagged: entry["flagged"] as? Bool ?? false
-        )
     }
 
     // MARK: Opaque message identifiers
@@ -498,6 +689,7 @@ actor MailService {
               let ref = try? JSONDecoder().decode(MailMessageRef.self, from: data) else {
             throw MailError.invalidInput("Invalid message id '\(id)'. Use an id returned by mail_search.")
         }
+        guard ref.id > 0, (1...10000300).contains(ref.position ?? 1) else { throw MailError.invalidInput("Invalid Mail reference") }
         return ref
     }
 
@@ -524,6 +716,9 @@ nonisolated struct MailMessageRef: Codable, Sendable {
     let account: String
     let mailbox: String
     let id: Int
+    var source: String? = nil
+    var unified: Bool? = nil
+    var position: Int? = nil
 }
 
 nonisolated struct MailStructure: Codable, Sendable {
@@ -533,6 +728,7 @@ nonisolated struct MailStructure: Codable, Sendable {
 nonisolated struct MailAccount: Codable, Sendable {
     let name: String
     let mailboxes: [String]
+    let unreadCounts: [MailCount]
 }
 
 nonisolated struct MessageSummary: Codable, Sendable {
@@ -545,6 +741,8 @@ nonisolated struct MessageSummary: Codable, Sendable {
     let dateReceived: Date?
     let isRead: Bool
     let isFlagged: Bool
+    var wasRepliedTo: Bool? = nil
+    var attachments:[MailFile]? = nil
 }
 
 nonisolated struct Message: Codable, Sendable {
@@ -560,6 +758,13 @@ nonisolated struct Message: Codable, Sendable {
     let isRead: Bool
     let isFlagged: Bool
     let content: String
+    let wasRepliedTo: Bool?
+    let messageID: String?
+    let inReplyTo: String?
+    let references: [String]
+    let attachments: [MailFile]?
+    let attachmentCount: Int?
+    let attachmentStatus: String
 }
 
 nonisolated enum MailError: LocalizedError {
@@ -580,6 +785,55 @@ nonisolated enum MailError: LocalizedError {
         case .notFound: return -32032
         case .invalidInput: return -32602
         case .scriptError: return -32033
+        }
+    }
+}
+
+nonisolated struct MailCount: Codable, Sendable { let mailbox:String; let unread:Int? }
+nonisolated struct MailFile: Codable, Sendable { let name:String; var mimeType:String; let sizeBytes:Int?; let downloaded:Bool?
+    var mimeSource = "unknown"
+    static func status(_ files:[MailFile]?) -> String {
+        guard let files else { return "unavailable" }
+        if files.isEmpty { return "none" }
+        return files.contains { $0.name.isEmpty || $0.mimeType.isEmpty || $0.sizeBytes == nil || $0.downloaded == nil } ? "partial" : "complete"
+    }
+}
+nonisolated struct MailPage: Codable, Sendable {
+    var items:[MessageSummary]
+    var scanned:Int
+    var totalInMailbox:Int
+    var nextOffset:Int?
+    var unknownDates = 0
+    var unknownReplyStatus = 0
+    var unavailableBodies = 0
+    var mailboxChanged = false
+    var source = "live"
+    var coverage:[IndexCoverage]? = nil
+    var unknownAttachments = 0
+}
+nonisolated struct MailValue: Sendable {
+    var list:[MailValue] = []
+    var isList = false
+    var available = false
+    var text = ""
+    var date:Date?
+    var flag:Bool?
+    var number:Int? { Int(text) }
+    subscript(_ i:Int) -> MailValue { list.indices.contains(i) ? list[i] : MailValue() }
+    init() {}
+    init(_ d:NSAppleEventDescriptor) {
+        // AppleScript missing value (msng) differs from a zero count or false flag.
+        if d.descriptorType == 0x6d736e67 || d.descriptorType == typeNull ||
+            (d.descriptorType == typeType && d.typeCodeValue == 0x6d736e67) { return }
+        available = true
+        switch d.descriptorType {
+        case typeAEList:
+            isList = true
+            for i in 0..<d.numberOfItems { list.append(d.atIndex(i+1).map(MailValue.init) ?? MailValue()) }
+        case typeLongDateTime: date = d.dateValue
+        case typeBoolean,typeTrue,typeFalse: flag = d.booleanValue
+        case typeSInt32: text = String(d.int32Value)
+        default: text = d.stringValue ?? ""
         }
     }
 }

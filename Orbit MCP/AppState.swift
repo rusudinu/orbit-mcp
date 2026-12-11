@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import Network
 import EventKit
 import SwiftUI
 import Combine
@@ -65,6 +66,7 @@ final class AppState: ObservableObject {
     @Published var mailEnabled: Bool {
         didSet {
             UserDefaults.standard.set(mailEnabled, forKey: Self.mailEnabledKey)
+            updateIndexer()
             syncServiceFlags()
         }
     }
@@ -127,6 +129,42 @@ final class AppState: ObservableObject {
     let calendar = CalendarService()
     let notes = NotesService()
     let mail = MailService()
+    private var mailWorker:Task<Void,Never>?
+    @Published var indexNote="Off"
+    @Published var indexEnabled = UserDefaults.standard.bool(forKey:"orbit.mail.index4") {
+        didSet {
+            UserDefaults.standard.set(indexEnabled,forKey:"orbit.mail.index4")
+            updateIndexer()
+        }
+    }
+
+    private func updateIndexer() {
+        let prior=mailWorker
+        prior?.cancel()
+        indexNote = indexEnabled ? "Paused" : "Off"
+        mailWorker=Task { @MainActor [weak self] in
+            await prior?.value
+            guard let self, !Task.isCancelled else {return}
+            await self.mail.closeIndex()
+            guard self.indexEnabled && self.mailEnabled && self.serverStatus.isRunning else {return}
+            self.indexNote="Starting"
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds:5_000_000_000)
+                    if NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.mail").isEmpty {
+                        self.indexNote="Mail closed"
+                        continue
+                    }
+                    let status=try await self.mail.syncStep()
+                    if !Task.isCancelled {self.indexNote=status}
+                } catch {
+                    if Task.isCancelled {return}
+                    self.indexNote="Retry pending"
+                    try? await Task.sleep(nanoseconds:30_000_000_000)
+                }
+            }
+        }
+    }
     let serviceFlags = ServiceFlags()
     private var server: MCPHTTPServer?
 
@@ -281,30 +319,37 @@ final class AppState: ObservableObject {
     }
 
     func startServer() async {
-        guard !serverStatus.isRunning else { return }
+        guard !serverStatus.isRunning, serverStatus != .starting else { return }
         serverStatus = .starting
 
-        // Try the previously used port first so the user's saved config keeps working,
-        // then fall back to a user-set preferred port, then to OS-assigned (0).
-        var attempts: [UInt16] = []
-        if lastPort > 0, lastPort <= Int(UInt16.max) { attempts.append(UInt16(lastPort)) }
-        if preferredPort > 0, preferredPort <= Int(UInt16.max), !attempts.contains(UInt16(preferredPort)) {
-            attempts.append(UInt16(preferredPort))
+        let attempts: [UInt16]
+        if preferredPort == 0 {
+            attempts = UInt16(exactly: lastPort).flatMap { $0 == 0 ? nil : [$0, 0] } ?? [0]
+        } else if let fixed = UInt16(exactly: preferredPort) {
+            attempts = [fixed]
+        } else {
+            serverStatus = .failed("Port must be between 0 and 65535")
+            return
         }
-        attempts.append(0)
 
         var lastError: Error?
         for candidate in attempts {
+          for delay in [0, 60, 120, 240, 480, 800] {
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
             let server = MCPHTTPServer(port: candidate, reminders: reminders, calendar: calendar, notes: notes, mail: mail, serviceFlags: serviceFlags)
             do {
                 let bound = try await server.start()
                 self.server = server
                 self.lastPort = Int(bound)
                 self.serverStatus = .running(port: bound)
+                updateIndexer()
                 return
             } catch {
                 lastError = error
                 await server.stop()
+                guard candidate != 0, (error as? NWError) == .posix(.EADDRINUSE) else { break }
+                lastError = NSError(domain: "Orbit", code: 48, userInfo: [NSLocalizedDescriptionKey: "Port \(candidate) is busy. Check other apps."])
+            }
             }
         }
         self.server = nil
@@ -312,6 +357,9 @@ final class AppState: ObservableObject {
     }
 
     func stopServer() async {
+        guard serverStatus != .starting else { return }
+        serverStatus = .starting
+        updateIndexer()
         if let server {
             await server.stop()
         }
@@ -320,6 +368,7 @@ final class AppState: ObservableObject {
     }
 
     func restartServer() async {
+        guard serverStatus.isRunning else { return }
         await stopServer()
         await startServer()
     }

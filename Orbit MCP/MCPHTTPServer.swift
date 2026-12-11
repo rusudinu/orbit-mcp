@@ -89,13 +89,25 @@ actor MCPHTTPServer {
     }
 
     func stop() async {
-        listener?.cancel()
+        let old = listener
         listener = nil
         for (_, c) in connections { c.cancel() }
         connections.removeAll()
+        guard let old else { return }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            let once = ResumeFlag()
+            old.stateUpdateHandler = { state in
+                if case .cancelled = state, once.tryConsume() { done.resume() }
+            }
+            old.cancel()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                if once.tryConsume() { done.resume() }
+            }
+        }
     }
 
     private func accept(_ connection: NWConnection) {
+        guard listener != nil else { connection.cancel(); return }
         let key = ObjectIdentifier(connection)
         connections[key] = connection
         connection.stateUpdateHandler = { [weak self] state in
