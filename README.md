@@ -122,3 +122,13 @@ gating and bearer-token authorization, and `TimeService` date parsing.
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, pull request expectations, and security-sensitive change guidance.
+
+### Searching Apple Mail
+
+Start with `mail_list_mailboxes` to discover accounts, mailbox names and available unread counts. Live `mail_search` can filter by received or sent date (`start` inclusive, `end` exclusive), reply status, unread status and text. Set `searchBody` to include message text. Follow `nextOffset` even when a filtered page has no matches. If `mailboxChanged` is true, restart paging and deduplicate by message ID.
+
+`mail_get` returns plain text, threading headers and attachment metadata where available. MIME types come from Mail, named MIME parts in small messages, or the filename extension. The response identifies the source. An inferred type is a hint.
+
+**Local Inbox Index** is an optional menu setting, off by default. Orbit builds its own SQLite cache through Apple Mail automation. It stores inbox metadata including subjects, senders, dates, flags, message identifiers and attachment metadata. The database has no separate encryption. Disabling indexing stops synchronization and retains the cache. To remove it, quit Orbit and remove its cache directory at `~/Library/Caches/com.codingshadows.Orbit-MCP/MailPlus4`.
+
+Use `useIndex: true` for cached inbox searches. Attachment filters (`mimeType` and `minBytes`) also select the index. Inspect `coverage` to see which inboxes have started syncing and compare indexed counts with mailbox totals. Large inboxes can take time, and cached results can be incomplete or stale. Use live search for other folders, body text and verification.

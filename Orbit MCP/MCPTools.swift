@@ -157,6 +157,7 @@ nonisolated enum MCPTools {
         "required": ["name", "mailboxes"],
         "properties": [
             "name": ["type": "string"],
+            "unreadCounts": ["type":"array","items":["type":"object","properties":["mailbox":["type":"string"],"unread":["type":"integer"]]]],
             "mailboxes": [
                 "type": "array",
                 "items": ["type": "string"]
@@ -188,6 +189,8 @@ nonisolated enum MCPTools {
             "sender": ["type": "string"],
             "dateSent": ["type": ["string", "null"], "format": "date-time"],
             "dateReceived": ["type": ["string", "null"], "format": "date-time"],
+            "attachments": ["type":"array","items":["type":"object"]],
+            "wasRepliedTo": ["type":"boolean"],
             "isRead": ["type": "boolean"],
             "isFlagged": ["type": "boolean"]
         ],
@@ -207,8 +210,15 @@ nonisolated enum MCPTools {
             "cc": ["type": "array", "items": ["type": "string"]],
             "dateSent": ["type": ["string", "null"], "format": "date-time"],
             "dateReceived": ["type": ["string", "null"], "format": "date-time"],
+            "wasRepliedTo": ["type":"boolean"],
             "isRead": ["type": "boolean"],
             "isFlagged": ["type": "boolean"],
+            "messageID": ["type":"string"],
+            "inReplyTo": ["type":"string"],
+            "references": ["type":"array","items":["type":"string"]],
+            "attachmentStatus": ["type":"string","enum":["none","partial","complete","unavailable"],"description":"Unavailable means unknown, not zero. Partial means some metadata is missing."],
+            "attachmentCount": ["type":"integer","minimum":0],
+            "attachments": ["type":"array","items":["type":"object","properties":["name":["type":"string"],"mimeType":["type":"string"],"mimeSource":["type":"string","enum":["mail","header","extension","unknown"]],"sizeBytes":["type":"integer"],"downloaded":["type":"boolean"]]]],
             "content": ["type": "string"]
         ],
         "additionalProperties": true
@@ -650,7 +660,7 @@ nonisolated enum MCPTools {
         [
             "name": "mail_list_mailboxes",
             "title": "List Mail Accounts and Mailboxes",
-            "description": "Return every Mail account and the names of its mailboxes. Use an account + mailbox name to scope mail_search.",
+            "description": "Return every Mail account and its mailboxes with native unreadCounts. An absent count is unknown. Use an account + mailbox name to scope mail_search.",
             "inputSchema": [
                 "type": "object",
                 "properties": [:],
@@ -661,24 +671,38 @@ nonisolated enum MCPTools {
         [
             "name": "mail_search",
             "title": "Search Mail",
-            "description": "List recent messages, newest first. Defaults to the unified inbox across all accounts. Scope with an account and mailbox name, filter by unread, or match a case-insensitive substring against subject and sender. With a query, the most recent ~300 messages are scanned.",
+            "description": "Prefer useIndex=true for fast inbox metadata when enabled. Coverage is a partial snapshot, not proof of absence. Default live search in Apple Mail order. Continue with offset=nextOffset until absent, even on empty pages. If mailboxChanged, refresh from the beginning and deduplicate. Counts refer to the unfiltered mailbox. Missing reply flags or dates are unknown. The reply flag alone does not establish that a reply is needed.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "account": ["type": "string", "description": "Account name (from mail_list_mailboxes) to scope to."],
                     "mailbox": ["type": "string", "description": "Mailbox name. Special values 'inbox', 'sent', 'drafts', 'junk', 'trash' span all accounts. A custom mailbox name requires 'account'."],
                     "query": ["type": "string", "description": "Case-insensitive substring matched against subject and sender."],
+                    "start": ["type":"string","format":"date-time","description":"Inclusive ISO8601 timestamp with timezone"],
+                    "end": ["type":"string","format":"date-time","description":"Exclusive ISO8601 timestamp with timezone"],
+                    "dateField": ["type":"string","enum":["received","sent"],"default":"received"],
+                    "replied": ["type":"boolean","description":"Filter on Apple Mail was replied to"],
+                    "useIndex": ["type":"boolean","default":false,"description":"Fast local inbox metadata only. May be stale or partial. Check coverage and use live search for verification."],
+                    "mimeType": ["type":"string","description":"Exact attachment MIME, implies local inbox index. May be inferred."],
+                    "minBytes": ["type":"integer","minimum":0,"description":"Minimum bytes per attachment, implies local inbox index."],
+                    "searchBody": ["type":"boolean","default":false,"description":"Also match query in plain text. May fetch content. Up to 25 scanned per page."],
+                    "offset": ["type":"integer","minimum":0,"default":0],
+                    "scanLimit": ["type":"integer","minimum":1,"maximum":300,"description":"Maximum messages inspected per page. Defaults to 50 or limit, 10 for body."],
                     "unreadOnly": ["type": "boolean", "default": false, "description": "Only return unread messages."],
                     "limit": ["type": "integer", "minimum": 1, "maximum": 100, "default": 25]
                 ],
                 "additionalProperties": false
             ],
-            "outputSchema": listOf(mailMessageSummarySchema)
+            "outputSchema": ["type":"object","required":["items","scanned","totalInMailbox"],"properties":[
+                "items":["type":"array","items":mailMessageSummarySchema],
+                "scanned":["type":"integer"],"totalInMailbox":["type":"integer"],"nextOffset":["type":"integer"],
+                "source":["type":"string"],"coverage":["type":"array","items":["type":"object"]],"unknownAttachments":["type":"integer"],"mailboxChanged":["type":"boolean"],"unknownDates":["type":"integer"],"unavailableBodies":["type":"integer"],"unknownReplyStatus":["type":"integer"]
+            ]]
         ],
         [
             "name": "mail_get",
             "title": "Get Message",
-            "description": "Fetch a single message by its opaque id (from mail_search), including recipients and the plaintext body.",
+            "description": "Fetch a single message by its opaque id (from mail_search), including plaintext, recipients, attachment metadata, Mail reply flag, messageID, inReplyTo and references when available.",
             "inputSchema": [
                 "type": "object",
                 "required": ["id"],
